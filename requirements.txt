@@ -1,0 +1,9 @@
+uiautomation
+keyboard
+PyGetWindow
+ollama
+pydantic
+pyautogui
+pytesseract
+pywin32
+Pillow
