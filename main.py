@@ -5,12 +5,32 @@ from sys import platform
 import keyboard
 import pygetwindow as gw
 import time
-from ollama import chat
-from pydantic import BaseModel
+import threading
+import httpx
+from ollama import chat, ResponseError
+from pydantic import BaseModel, ValidationError
 from typing import Literal
 import pyautogui
 import pytesseract
+import win32con
 import win32gui
+
+STOP_HOTKEY = "ctrl+alt+q" # if you change this then also change the keys in listen_for_stop
+MAX_TURNS = 10 # max actions per step
+ACTION_PAUSE = 0.8 # seconds the screen gets to update after an action
+DEFAULT_WAIT = 3 # used when the model gives no time_seconds
+MAX_WAIT = 60
+MODEL_TRIES = 3
+
+# actions which can't run without these fields
+REQUIRED_FIELDS = {
+	"move_cursor": ("x", "y"),
+	"left_click": ("x", "y"),
+	"right_click": ("x", "y"),
+	"type": ("text",),
+	"keyboard_shortcut": ("shortcut",),
+	"single_keyboard_key": ("key",),
+}
 
 # TODO
 # 1. ocr is preferred. let the agent search a keyword in the screen context and give info about it instead of giving it the whole screen context in one prompt.
@@ -51,6 +71,62 @@ class step(BaseModel):
 class plan_output(BaseModel):
 	explanation: str
 	steps: list[step]
+
+
+class EmergencyStop(Exception):
+	pass
+
+class ModelError(Exception):
+	pass
+
+stop_event = threading.Event()
+
+def request_stop():
+	if not stop_event.is_set():
+		stop_event.set()
+		print("\nStop requested, no more actions will be sent.")
+
+def listen_for_stop():
+	# registered with windows because keyboard.add_hotkey misses presses while the agent itself is typing
+	try:
+		win32gui.RegisterHotKey(None, 1, win32con.MOD_CONTROL | win32con.MOD_ALT, ord("Q"))
+	except Exception as e:
+		print(f"{STOP_HOTKEY} is not available ({e}), use the mouse corner to stop the agent.")
+		return
+	while True:
+		if win32gui.GetMessage(None, 0, 0)[1][1] == win32con.WM_HOTKEY:
+			request_stop()
+
+def check_stop():
+	if stop_event.is_set():
+		raise EmergencyStop(f"{STOP_HOTKEY} was pressed")
+	try:
+		pyautogui.failSafeCheck()
+	except pyautogui.FailSafeException:
+		raise EmergencyStop("the mouse is in a corner of the screen")
+
+def wait(seconds):
+	end = time.time() + seconds
+	while time.time() < end:
+		check_stop()
+		time.sleep(0.05)
+	check_stop()
+
+def ask_model(model, messages, schema, think):
+	error = None
+	for i in range(MODEL_TRIES):
+		check_stop()
+		try:
+			# ollama doesn't enforce the json format while thinking, so the retries are done without it
+			response = chat(think=think and i == 0, model = model, messages = messages, format=schema.model_json_schema(), options={"num_ctx": 8192})
+			return schema.model_validate_json(response.message.content)
+		except ValidationError as e:
+			error = f"invalid reply: {e.errors()[0]['msg']}"
+		except (ResponseError, ConnectionError, httpx.HTTPError) as e:
+			error = f"{e}"
+			wait(1)
+		print(f"\tModel call {i + 1}/{MODEL_TRIES} failed: {error}")
+	raise ModelError(error)
 
 
 class AIPC:
@@ -205,9 +281,8 @@ class AIPC:
 		screen_text = self.get_active_window_text()
 		windows_op = self.get_windows()
 		messages = [{"role": "system", "content": f"{self.system_prompt}\n\nScreen Context: {screen_text}\n\nOpen Windows: {windows_op['open_windows']}\n\nWindow in focus: {windows_op['active_window']}"}, {"role": "user", "content": f"You already did these things:\n{"\n".join([": ".join([entry[i] for i in entry]) for entry in self.history])}\n\nCriteria: {self.goal.what_to_do}{f"\n\nSituation: {self.goal.precondition}" if self.goal.precondition != None else ""}{f"\n\nVerification Criteria: {self.goal.verification_criteria}" if self.goal.verification_criteria != None else ""}\n\nIf the Verification Criteria has already been met or completed, then please set the 'action' to 'goal_complete'"}]
-		response = chat(think=self.think, model = self.model, messages = messages, format=tool_output.model_json_schema(), options={"num_ctx": 8192})
 		# pp(screen_text, indent=4)
-		result = tool_output.model_validate_json(response.message.content)
+		result = ask_model(self.model, messages, tool_output, self.think)
 		self.history.append({"role": "assistant", "content": result.model_dump_json()})
 
 		return result
@@ -217,6 +292,12 @@ class AIPC:
 
 	def tool_calling(self, result):
 		act = result.action
+
+		check_stop()
+
+		missing = [f for f in REQUIRED_FIELDS.get(act, ()) if getattr(result, f) is None]
+		if missing:
+			raise ValueError(f"{act} was not done because these fields were missing: {', '.join(missing)}")
 
 		if act == "move_cursor":
 			pyautogui.moveTo(result.x, result.y)
@@ -228,7 +309,9 @@ class AIPC:
 			pyautogui.click(result.x, result.y, button="right")
 
 		elif act == "type":
-			pyautogui.write(result.text)
+			for char in result.text:
+				check_stop()
+				pyautogui.write(char, _pause=False)
 
 		elif act == "message":
 			print(f"AIPC: {result.message}")
@@ -238,6 +321,10 @@ class AIPC:
 
 		elif act == "single_keyboard_key":
 			keyboard.press_and_release(result.key)
+
+		elif act == "wait_for_seconds":
+			seconds = DEFAULT_WAIT if result.time_seconds is None else result.time_seconds
+			wait(min(max(seconds, 0), MAX_WAIT))
 
 		elif act == "goal_complete":
 			print("Goal completed!")
@@ -259,12 +346,31 @@ class AIPC:
 		ctr = 1
 		res = False
 		while self.active:
-			result = self.output()
+			if ctr > MAX_TURNS:
+				print(f"Step Failed! Not finished after {MAX_TURNS} turns.")
+				self.history.append({"role": "error", "content": f"The step was stopped because it was not finished after {MAX_TURNS} turns"})
+				self.stop()
+				break
+
+			check_stop()
+			try:
+				result = self.output()
+			except ModelError as e:
+				print(f"Step Failed! The model gave no usable reply: {e}")
+				self.history.append({"role": "error", "content": f"The model gave no usable reply: {e}"})
+				self.stop()
+				break
+
 			result_dict = result.model_dump()
 			print(f"\tSubstep {ctr}: \n\t\tExplanation: {result_dict["explanation"]}\n\t\tAction: {result_dict["action"]}{"".join(f"\n\t\t{k}: {result_dict[k]}" for k in ("x", "y", "text", "message", "shortcut", "key", "time_seconds") if result_dict.get(k) is not None)}")
 			try:
 				res = self.tool_calling(result)
+				if self.active and result.action not in ("message", "wait_for_seconds"):
+					wait(ACTION_PAUSE)
+			except (EmergencyStop, pyautogui.FailSafeException):
+				raise
 			except Exception as e:
+				print(f"\t\tError: {e}")
 				self.history.append({"role": "error", "content": f"{e}"})
 
 			ctr+=1
@@ -357,8 +463,8 @@ class Planner:
 	def output(self, user_prompt):
 		screen_text = self.get_active_window_text()
 		windows_op = self.get_windows()
-		response = chat(think=self.think, model = self.model, messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{user_prompt}"}], format=plan_output.model_json_schema(), options={"num_ctx": 8192}) # removed \n\n\nScreen Context: {screen_text} for the time being
-		result = plan_output.model_validate_json(response.message.content)
+		messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{user_prompt}"}] # removed \n\n\nScreen Context: {screen_text} for the time being
+		result = ask_model(self.model, messages, plan_output, self.think)
 		self.history.append({"role": "planner", "content": result})
 
 		return result
@@ -367,8 +473,9 @@ class Planner:
 	def replan(self, context):
 		screen_text = self.get_active_window_text()
 		windows_op = self.get_windows()
-		response = chat(think=self.think, model = self.model, messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{context}"}], format=plan_output.model_json_schema(), options={"num_ctx": 8192})
-		result = plan_output.model_validate_json(response.message.content)
+		# the replan prompt only says that the last plan failed, the rules and the json format are in the planner prompt
+		messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\n{self.replan_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{context}"}]
+		result = ask_model(self.model, messages, plan_output, self.think)
 		self.history.append({"role": "replanner", "content": result})
 
 		return result
@@ -400,7 +507,7 @@ class Executor:
 		self.log_entry("planner", response)
 
 	def replan(self):
-		response = self.planner.replan(f"These are the things done by the execution agents, look at the last entry for replanning.\n{"\n".join([": ".join([str(entry[i]) for i in entry]) for entry in self.history])}") # the self.history parsing should change since for subagent history we need to go one layer deeper
+		response = self.planner.replan(f"Goal: {self.user_prompt}\n\nThese are the things done by the execution agents, look at the last entry for replanning.\n{"\n".join([": ".join([str(entry[i]) for i in entry]) for entry in self.history])}") # the self.history parsing should change since for subagent history we need to go one layer deeper
 		self.plan = response.steps
 		self.log_entry("replanner", response)
 
@@ -430,7 +537,14 @@ class Executor:
 
 
 executor = Executor()
-executor.flow()
+threading.Thread(target=listen_for_stop, daemon=True).start()
+print(f"To stop the agent press {STOP_HOTKEY} or move the mouse into a corner of the screen.")
+try:
+	executor.flow()
+except (EmergencyStop, pyautogui.FailSafeException) as e:
+	print(f"\nStopped: {e}")
+except ModelError as e:
+	print(f"\nStopped, the planner gave no usable reply: {e}")
 
 
 
