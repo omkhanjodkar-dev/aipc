@@ -4,8 +4,10 @@ Actions:
 - keyboard_shortcut: key combo, e.g. "win+r", "ctrl+s", "alt+tab" (set "shortcut")
 - single_keyboard_key: one key, e.g. "enter", "tab", "esc" (set "key")
 - type: type text (set "text")
-- left_click / right_click: click at x, y (set "x", "y")
-- move_cursor: move to x, y
+- left_click: normal click, use this to press buttons, links and fields (set "x", "y")
+- right_click: ONLY to open a context menu (set "x", "y")
+- move_cursor: move to x, y (set "x", "y")
+- wait_for_seconds: wait for something to finish loading (set "time_seconds")
 - message: tell the user something (set "message")
 - goal_complete: the Verification Criteria are met on the current screen
 - step_failed: you are stuck or the Precondition is wrong (set "message" with the reason)
