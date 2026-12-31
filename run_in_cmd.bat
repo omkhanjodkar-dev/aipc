@@ -1,2 +1,2 @@
-cd /d "C:\AIPC"
-python "C:\AIPC\tp.py"
+cd /d "C:\dev\projects\ai\aipc"
+python "C:\dev\projects\ai\aipc\tp.py"

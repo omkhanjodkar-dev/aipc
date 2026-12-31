@@ -1,3 +1,5 @@
+from PIL import Image, ImageOps, ImageStat
+from pprint import pp
 import uiautomation as auto
 from sys import platform
 import keyboard
@@ -9,6 +11,10 @@ from typing import Literal
 import pyautogui
 import pytesseract
 import win32gui
+
+# TODO
+# 1. ocr is preferred. let the agent search a keyword in the screen context and give info about it instead of giving it the whole screen context in one prompt.
+# 2. let an agent first check if precondition is met, then another agent does the what_to_do part and then another agent checks the verification_criteria
 
 
 # input: text recognised on screen and its position
@@ -24,7 +30,7 @@ import win32gui
 # uiautomation might not work sometimes if the app doesn't expose its tree so keep ocr as fallback, i haven't done that currently
 
 # for each step made by the planner it should also give a verification criteria as in what to check to confirm if the step is completed
-# moreover for each step it should also have a situation string which tells us in what situation are you currently, and if you aren't in that situation then it goes to planner again
+# moreover for each step it should also have a precondition string which tells us in what precondition are you currently, and if you aren't in that precondition then it goes to planner again
 
 class tool_output(BaseModel):
 	explanation: str
@@ -38,7 +44,7 @@ class tool_output(BaseModel):
 	time_seconds: int | None = None
 
 class step(BaseModel):
-	situation: str
+	precondition: str
 	what_to_do: str
 	verification_criteria: str
 
@@ -64,40 +70,72 @@ class AIPC:
 		self.goal = "No goal"
 
 	def get_windows(self):
-		windows = [w.title for w in gw.getAllWindows() if w.title.strip()]
-		active = gw.getActiveWindow()
+		for i in range(3):
+			windows = [w.title for w in gw.getAllWindows() if w.title.strip()]
+			try:
+				active = gw.getActiveWindow()
+			except Exception as e:
+				print(e)
+				continue
 
-		return {
-			"open_windows": windows,
-			"active_window": active.title if active else None
-		}
+			return {
+				"open_windows": windows,
+				"active_window": active.title if active else None
+			}
+		return None
 
-	def get_screen_text(self):
+
+	def get_screen_text(self, scale=2, min_conf=50):
 		screenshot = pyautogui.screenshot()
 
+		# Preprocess: grayscale, dark text on light background, stretch contrast, enlarge
+		img = screenshot.convert("L")
+		if ImageStat.Stat(img).mean[0] < 128:
+			img = ImageOps.invert(img)
+		img = ImageOps.autocontrast(img, cutoff=1)
+		img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
+
 		data = pytesseract.image_to_data(
-			screenshot,
+			img,
+			config="--oem 3 --psm 11",
 			output_type=pytesseract.Output.DICT
 		)
 
-		result = {}
+		groups = []
+		last_line = None
 
 		for i, text in enumerate(data["text"]):
 			text = text.strip()
-
-			if not text:
+			if not text or float(data["conf"][i]) < min_conf:
 				continue
 
-			x = data["left"][i]
-			y = data["top"][i]
-			width = data["width"][i]
-			height = data["height"][i]
+			left, top = data["left"][i], data["top"][i]
+			right = left + data["width"][i]
+			bottom = top + data["height"][i]
+			line = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
 
-			result[text] = [x, y, [width, height]]
+			# Join words on the same line unless there's a big gap between them
+			if groups and line == last_line and left - groups[-1]["box"][2] < (bottom - top):
+				box = groups[-1]["box"]
+				groups[-1]["words"].append(text)
+				groups[-1]["box"] = [box[0], min(box[1], top), max(box[2], right), max(box[3], bottom)]
+			else:
+				groups.append({"words": [text], "box": [left, top, right, bottom]})
+
+			last_line = line
+
+		# Convert back to real screen coordinates
+		result = []
+		for g in groups:
+			l, t, r, b = [round(v / scale) for v in g["box"]]
+			result.append({
+				"text": " ".join(g["words"]),
+				"position": [l, t, [r - l, b - t]]
+			})
 
 		return result
 
-	def get_active_window_text(self, max_depth=8):
+	def get_active_window_text(self, max_depth=5):
 		result = []
 
 		with auto.UIAutomationInitializerInThread():
@@ -166,11 +204,16 @@ class AIPC:
 	def output(self):
 		screen_text = self.get_active_window_text()
 		windows_op = self.get_windows()
-		response = chat(think=self.think, model = self.model, messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nScreen Context: {screen_text}\n\n\nOpen Windows: {windows_op}\n\n\nHistory: {self.history}\n\n\nGoal: {self.goal.what_to_do}\n\n\nSituation: {self.goal.situation}\n\n\nVerification Criteria: {self.goal.verification_criteria}"}], format=tool_output.model_json_schema(), options={"num_ctx": 81920})
+		messages = [{"role": "system", "content": f"{self.system_prompt}\n\nScreen Context: {screen_text}\n\nOpen Windows: {windows_op['open_windows']}\n\nWindow in focus: {windows_op['active_window']}"}, {"role": "user", "content": f"You already did these things:\n{"\n".join([": ".join([entry[i] for i in entry]) for entry in self.history])}\n\nCriteria: {self.goal.what_to_do}{f"\n\nSituation: {self.goal.precondition}" if self.goal.precondition != None else ""}{f"\n\nVerification Criteria: {self.goal.verification_criteria}" if self.goal.verification_criteria != None else ""}\n\nIf the Verification Criteria has already been met or completed, then please set the 'action' to 'goal_complete'"}]
+		response = chat(think=self.think, model = self.model, messages = messages, format=tool_output.model_json_schema(), options={"num_ctx": 8192})
+		# pp(screen_text, indent=4)
 		result = tool_output.model_validate_json(response.message.content)
 		self.history.append({"role": "assistant", "content": result.model_dump_json()})
 
 		return result
+
+	def get_history(self):
+		return self.history
 
 	def tool_calling(self, result):
 		act = result.action
@@ -188,7 +231,7 @@ class AIPC:
 			pyautogui.write(result.text)
 
 		elif act == "message":
-			print(f"\nAIPC: {result.message}")
+			print(f"AIPC: {result.message}")
 
 		elif act == "keyboard_shortcut":
 			keyboard.press_and_release(result.shortcut)
@@ -197,8 +240,14 @@ class AIPC:
 			keyboard.press_and_release(result.key)
 
 		elif act == "goal_complete":
-			print("\nGoal completed!")
+			print("Goal completed!")
 			self.stop()
+
+		elif act == "step_failed":
+			print("Step Failed!")
+			self.stop()
+
+		return act == 'goal_complete'
 
 
 	def stop(self):
@@ -207,19 +256,31 @@ class AIPC:
 
 	def start(self):
 		self.active = True
-
+		ctr = 1
+		res = False
 		while self.active:
 			result = self.output()
-			self.tool_calling(result)
-			print(result.model_dump_json())
-			# time.sleep(10)
+			result_dict = result.model_dump()
+			print(f"\tSubstep {ctr}: \n\t\tExplanation: {result_dict["explanation"]}\n\t\tAction: {result_dict["action"]}{"".join(f"\n\t\t{k}: {result_dict[k]}" for k in ("x", "y", "text", "message", "shortcut", "key", "time_seconds") if result_dict.get(k) is not None)}")
+			try:
+				res = self.tool_calling(result)
+			except Exception as e:
+				self.history.append({"role": "error", "content": f"{e}"})
+
+			ctr+=1
+
+		return res
+
+			
 
 
 class Planner:
-	def __init__(self, system_prompt, model, think: bool = False):
+	def __init__(self, system_prompt, replan_prompt, model, think: bool = False):
 		self.system_prompt = system_prompt
+		self.replan_prompt = replan_prompt
 		self.model = model
 		self.think = think
+		self.history = []
 
 	def get_windows(self):
 		windows = [w.title for w in gw.getAllWindows() if w.title.strip()]
@@ -230,32 +291,8 @@ class Planner:
 			"active_window": active.title if active else None
 		}
 
-	def get_screen_text(self):
-		screenshot = pyautogui.screenshot()
 
-		data = pytesseract.image_to_data(
-			screenshot,
-			output_type=pytesseract.Output.DICT
-		)
-
-		result = {}
-
-		for i, text in enumerate(data["text"]):
-			text = text.strip()
-
-			if not text:
-				continue
-
-			x = data["left"][i]
-			y = data["top"][i]
-			width = data["width"][i]
-			height = data["height"][i]
-
-			result[text] = [x, y, [width, height]]
-
-		return result
-
-	def get_active_window_text(self, max_depth=8):
+	def get_active_window_text(self, max_depth=5):
 		result = []
 
 		with auto.UIAutomationInitializerInThread():
@@ -279,7 +316,6 @@ class Planner:
 
 				texts = []
 
-				# Control name
 				try:
 					name = control.Name.strip()
 					if name:
@@ -287,7 +323,6 @@ class Planner:
 				except Exception:
 					pass
 
-				# Editable text / input values
 				try:
 					pattern = control.GetValuePattern()
 					if pattern and pattern.Value:
@@ -295,7 +330,6 @@ class Planner:
 				except Exception:
 					pass
 
-				# Document and rich text content
 				try:
 					pattern = control.GetTextPattern()
 					if pattern:
@@ -305,7 +339,6 @@ class Planner:
 				except Exception:
 					pass
 
-				# Remove duplicate text within the same element
 				texts = list(dict.fromkeys(t for t in texts if t))
 
 				if texts:
@@ -324,11 +357,80 @@ class Planner:
 	def output(self, user_prompt):
 		screen_text = self.get_active_window_text()
 		windows_op = self.get_windows()
-		response = chat(think=self.think, model = self.model, messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{user_prompt}"}], format=plan_output.model_json_schema(), options={"num_ctx": 81920}) # removed \n\n\nScreen Context: {screen_text} for the time being
+		response = chat(think=self.think, model = self.model, messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{user_prompt}"}], format=plan_output.model_json_schema(), options={"num_ctx": 8192}) # removed \n\n\nScreen Context: {screen_text} for the time being
 		result = plan_output.model_validate_json(response.message.content)
+		self.history.append({"role": "planner", "content": result})
 
 		return result
 
+
+	def replan(self, context):
+		screen_text = self.get_active_window_text()
+		windows_op = self.get_windows()
+		response = chat(think=self.think, model = self.model, messages = [{"role": "system", "content": f"{self.system_prompt}\n\n\nSystem Platform: {platform}\n\n\nOpen Windows: {windows_op}"}, {"role": "user", "content": f"{context}"}], format=plan_output.model_json_schema(), options={"num_ctx": 8192})
+		result = plan_output.model_validate_json(response.message.content)
+		self.history.append({"role": "replanner", "content": result})
+
+		return result
+
+
+class Executor:
+	def __init__(self):
+		self.history = []
+		self.user_prompt = input("Enter a prompt: ")
+		self.plan = []
+		self.unity = time.time()
+
+		with open("planner_prompt.txt", "r") as f:
+			self.planner_prompt = f.read()
+		with open("replan_prompt.txt", "r") as f:
+			self.replan_prompt = f.read()
+		with open("subagent_prompt.txt", "r") as f:
+			self.subagent_prompt = f.read()
+
+		self.planner = Planner(system_prompt = self.planner_prompt, replan_prompt = self.replan_prompt, model = "gemma4", think = True)
+
+	def log_entry(self, role, content):
+		entry = {"role": role, "content": content, "relative-time": int(time.time() - self.unity)}
+		self.history.append(entry)
+
+	def make_plan(self):
+		response = self.planner.output(user_prompt = self.user_prompt)
+		self.plan = response.steps
+		self.log_entry("planner", response)
+
+	def replan(self):
+		response = self.planner.replan(f"These are the things done by the execution agents, look at the last entry for replanning.\n{"\n".join([": ".join([str(entry[i]) for i in entry]) for entry in self.history])}") # the self.history parsing should change since for subagent history we need to go one layer deeper
+		self.plan = response.steps
+		self.log_entry("replanner", response)
+
+	def exec_step(self, step, count):
+		subagent = AIPC(system_prompt = self.subagent_prompt, model = "gemma4", think = True)
+		subagent.set_goal(step)
+		out = subagent.start()
+		self.log_entry(f"subagent {count}", subagent.get_history())
+		return out
+
+	def flow(self):
+		self.make_plan()
+
+		print(f"\nPlan:\n{"\n".join([str(i) for i in self.plan])}")
+
+		for i in range(5): # max 5 replans
+			out = False
+			for ctr, step in enumerate(self.plan):
+				print(f"\nStep {ctr}: ")
+				out = self.exec_step(step, ctr)
+				if not out:
+					self.replan()
+					break
+			if out:
+				break
+
+
+
+executor = Executor()
+executor.flow()
 
 
 
@@ -337,17 +439,26 @@ class Planner:
 # aipc.start()
 
 # fetching sys prompts for the planner and aipc
-with open("system_prompt_planner1.txt", "r") as f:
-	system_prompt_planner1 = f.read()
-with open("system_prompt.txt", "r") as f:
-	system_prompt = f.read()
+# with open("system_prompt_planner1.txt", "r") as f:
+# 	system_prompt_planner1 = f.read()
+# with open("replan_prompt.txt", "r") as f:
+# 	replan_prompt = f.read()
+# with open("system_prompt.txt", "r") as f:
+# 	system_prompt = f.read()
 
-planner = Planner(system_prompt = system_prompt_planner1, model = "gemma4:12b", think = True)
-response = planner.output(user_prompt = input("Enter a prompt: "))
-plan = response.steps
-print(response)
-for step in plan:
-	aipc = AIPC(system_prompt = system_prompt, model = "gemma4:12b", think = True)
-	aipc.set_goal(step)
-	print(aipc.goal)
-	aipc.start()
+# planner = Planner(system_prompt = system_prompt_planner1, replan_prompt = replan_prompt, model = "gemma4", think = True)
+# response = planner.output(user_prompt = input("Enter a prompt: "))
+# plan = response.steps
+# print("\nPlan:")
+# print(f"{"\n".join([f"\t{step}" for step in response.steps])}")
+# ctr = 1
+# for step in plan:
+# 	aipc = AIPC(system_prompt = system_prompt, model = "gemma4", think = True)
+# 	aipc.set_goal(step)
+
+# 	print(f"\nStep {ctr}: ", end="")
+# 	print(aipc.goal)
+	
+# 	aipc.start()
+
+# 	ctr+=1
